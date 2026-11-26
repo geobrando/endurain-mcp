@@ -2,88 +2,57 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
 
-from endurain_mcp.client import EndurainClient
+from ..conftest import body, params, url
 
 
-@pytest.fixture()
-def mock_client():
-    return MagicMock(spec=EndurainClient)
+def test_list_weight_filters(call, httpx_mock):
+    httpx_mock.add_response(url=url("/health/weight"), json={"items": [], "total": 0})
+    call("list_weight", start_date="2026-11-01", end_date="2026-11-26")
+    assert params(httpx_mock.get_request()) == {
+        "page_number": "1",
+        "num_records": "25",
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-26",
+    }
 
 
-class TestSleep:
-    def test_list_sleep(self, mock_client):
-        mock_client.get.return_value = [{"id": 1, "total_minutes": 480}]
-        result = mock_client.get("/health/sleep/page_number/1/num_records/20") or []
-        assert result[0]["total_minutes"] == 480
-
-    def test_list_sleep_none_returns_empty(self, mock_client):
-        mock_client.get.return_value = None
-        result = mock_client.get("/health/sleep/page_number/1/num_records/20") or []
-        assert result == []
-
-    def test_create_sleep(self, mock_client):
-        mock_client.post.return_value = {"id": 10, "sleep_date": "2026-04-15"}
-        result = mock_client.post(
-            "/health/sleep/create",
-            json={"sleep_date": "2026-04-15", "total_minutes": 420},
-        )
-        assert result["id"] == 10
-
-    def test_delete_sleep(self, mock_client):
-        mock_client.delete.return_value = {"detail": "deleted"}
-        mock_client.delete("/health/sleep/10/delete")
-        mock_client.delete.assert_called_once_with("/health/sleep/10/delete")
+def test_create_weight_uses_api_field_names(call, httpx_mock):
+    httpx_mock.add_response(method="POST", url=url("/health/weight"), json={"id": "w1"})
+    call("create_weight", date="2026-11-26", weight_kg=78.4, body_fat_percent=18.2)
+    assert body(httpx_mock.get_request()) == {
+        "date": "2026-11-26",
+        "weight_kg": 78.4,
+        "body_fat_percent": 18.2,
+    }
 
 
-class TestWeight:
-    def test_list_weight(self, mock_client):
-        mock_client.get.return_value = [{"id": 1, "weight": 75.0}]
-        result = mock_client.get("/health/weight/page_number/1/num_records/20") or []
-        assert result[0]["weight"] == 75.0
-
-    def test_create_weight(self, mock_client):
-        mock_client.post.return_value = {"id": 5, "weight": 74.5}
-        result = mock_client.post(
-            "/health/weight/create",
-            json={"weight_date": "2026-04-15", "weight": 74.5},
-        )
-        assert result["weight"] == 74.5
+def test_create_sleep_validates_hrv(call):
+    with pytest.raises(ValueError, match="hrv_status"):
+        call("create_sleep", date="2026-11-26", total_sleep_seconds=27000, hrv_status="GOOD")
 
 
-class TestSteps:
-    def test_list_steps(self, mock_client):
-        mock_client.get.return_value = [{"id": 1, "steps": 10000}]
-        result = mock_client.get("/health/steps/page_number/1/num_records/20") or []
-        assert result[0]["steps"] == 10000
-
-    def test_create_steps(self, mock_client):
-        mock_client.post.return_value = {"id": 3, "steps": 8500}
-        result = mock_client.post(
-            "/health/steps/create",
-            json={"steps_date": "2026-04-15", "steps": 8500},
-        )
-        assert result["steps"] == 8500
+def test_edit_steps_is_versioned(call, httpx_mock):
+    httpx_mock.add_response(method="GET", url=url("/health/steps/s1"), json={"version": 1})
+    httpx_mock.add_response(method="PATCH", url=url("/health/steps/s1"), json={"steps": 9000})
+    assert call("edit_steps", steps_id="s1", steps=9000) == {"steps": 9000}
+    assert httpx_mock.get_requests(method="PATCH")[0].headers["If-Match"] == '"1"'
 
 
-class TestHealthTargets:
-    def test_list_targets(self, mock_client):
-        mock_client.get.return_value = [{"id": 1, "target_type": "steps"}]
-        result = mock_client.get("/health_targets") or []
-        assert result[0]["target_type"] == "steps"
+def test_edit_steps_needs_a_field(call):
+    with pytest.raises(ValueError, match="at least one"):
+        call("edit_steps", steps_id="s1")
 
-    def test_create_target(self, mock_client):
-        mock_client.post.return_value = {"id": 2, "target_type": "weight"}
-        result = mock_client.post(
-            "/health_targets/create",
-            json={"target_type": "weight", "target_value": 70.0},
-        )
-        assert result["target_type"] == "weight"
 
-    def test_delete_target(self, mock_client):
-        mock_client.delete.return_value = {"detail": "deleted"}
-        mock_client.delete("/health_targets/2/delete")
-        mock_client.delete.assert_called_once()
+def test_delete_sleep(call, httpx_mock):
+    httpx_mock.add_response(method="GET", url=url("/health/sleep/s1"), json={"version": 3})
+    httpx_mock.add_response(method="DELETE", url=url("/health/sleep/s1"), status_code=204)
+    assert call("delete_sleep", sleep_id="s1") == {"deleted": "s1"}
+
+
+def test_edit_health_targets(call, httpx_mock):
+    httpx_mock.add_response(method="GET", url=url("/health/targets"), json={"version": 2})
+    httpx_mock.add_response(method="PATCH", url=url("/health/targets"), json={"steps": 12000})
+    call("edit_health_targets", steps=12000)
+    assert body(httpx_mock.get_requests(method="PATCH")[0]) == {"steps": 12000}

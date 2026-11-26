@@ -1,85 +1,123 @@
-"""Tests for activity tools using a mock EndurainClient."""
+"""Tests for activity tools against a mocked Endurain v0.21 API."""
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
 
-from endurain_mcp.client import EndurainClient
+from ..conftest import body, params, url
 
 
-@pytest.fixture()
-def mock_client():
-    return MagicMock(spec=EndurainClient)
+def test_list_activities_params_and_enrichment(call, httpx_mock):
+    httpx_mock.add_response(
+        url=url("/activities"),
+        json={
+            "items": [{"id": "a1", "pace": 0.3, "activity_type": "run"}],
+            "total": 41,
+            "page": 1,
+            "num_records": 25,
+            "next": 2,
+        },
+    )
+    result = call("list_activities", activity_type="trail_run", gear_id="g1", sort_by="distance")
+    assert result["items"][0]["pace_formatted"] == "5:00 /km"
+    assert (result["total"], result["page"], result["next_page"]) == (41, 1, 2)
+    assert params(httpx_mock.get_request()) == {
+        "type": "trail_run",
+        "gear_id": "g1",
+        "sort_by": "distance",
+        "page_number": "1",
+        "num_records": "25",
+    }
 
 
-class TestListActivities:
-    def test_returns_list(self, mock_client):
-        mock_client.get.return_value = [{"id": 1, "name": "Morning Run"}]
-        mock_client.get.side_effect = lambda path, **kw: (
-            {"id": 42} if path == "/users/me" else [{"id": 1, "name": "Morning Run"}]
-        )
-        from mcp.server.fastmcp import FastMCP
-
-        from endurain_mcp.tools.activities import register
-
-        mcp = FastMCP("test")
-        register(mcp, mock_client)
-
-        # Directly invoke the underlying function via the client
-        result = mock_client.get("/activities/user/42/page_number/1/num_records/20")
-        assert isinstance(result, list)
-
-    def test_empty_list_when_none(self, mock_client):
-        mock_client.get.return_value = None
-        result = mock_client.get("/activities/number") or []
-        assert result == []
+def test_list_activities_of_another_user(call, httpx_mock):
+    httpx_mock.add_response(url=url("/users/u2/activities"), json={"items": [], "next": None})
+    assert call("list_activities", user_id="u2")["items"] == []
 
 
-class TestGetActivity:
-    def test_returns_activity(self, mock_client):
-        mock_client.get.return_value = {"id": 5, "name": "Swim"}
-        result = mock_client.get("/activities/5")
-        assert result["id"] == 5
+def test_list_activities_rejects_gear_filter_for_other_user(call):
+    with pytest.raises(ValueError, match="own activities"):
+        call("list_activities", user_id="u2", gear_id="g1")
 
 
-class TestDeleteActivity:
-    def test_delete_calls_delete(self, mock_client):
-        mock_client.delete.return_value = {"detail": "Activity 5 deleted successfully"}
-        result = mock_client.delete("/activities/5/delete")
-        assert "deleted" in result["detail"]
+def test_list_activities_rejects_bad_sort(call):
+    with pytest.raises(ValueError, match="sort_by"):
+        call("list_activities", sort_by="speed")
 
 
-class TestEditActivity:
-    def test_edit_sends_payload(self, mock_client):
-        mock_client.put.return_value = {"Activity ID 5 updated successfully"}
-        result = mock_client.put("/activities/edit", json={"id": 5, "name": "Updated Run"})
-        mock_client.put.assert_called_once_with(
-            "/activities/edit", json={"id": 5, "name": "Updated Run"}
-        )
+def test_get_activities_count_uses_total(call, httpx_mock):
+    httpx_mock.add_response(url=url("/activities"), json={"items": [{}], "total": 312})
+    assert call("get_activities_count", activity_type="run") == 312
+    assert params(httpx_mock.get_request())["num_records"] == "1"
 
 
-class TestActivityStreams:
-    def test_returns_streams(self, mock_client):
-        mock_client.get.return_value = [{"lat": 48.0, "lon": 11.0}]
-        result = mock_client.get("/activities_streams/5")
-        assert len(result) == 1
+def test_this_week_reads_stats_for_me(call, httpx_mock, me):
+    httpx_mock.add_response(url=url("/users/u-me/activities/stats"), json={"run": {}})
+    assert call("get_activities_this_week", on_date="2026-11-26") == {"run": {}}
+    stats = httpx_mock.get_requests(url=url("/users/u-me/activities/stats"))[0]
+    assert params(stats) == {"period": "week", "date": "2026-11-26"}
 
 
-class TestFormatPace:
-    def test_known_pace(self):
-        from endurain_mcp.tools.utils import format_pace
+def test_edit_activity_is_versioned(call, httpx_mock):
+    httpx_mock.add_response(method="GET", url=url("/activities/a1"), json={"version": 9})
+    httpx_mock.add_response(
+        method="PATCH", url=url("/activities/a1"), json={"id": "a1", "name": "Long run"}
+    )
+    assert call("edit_activity", activity_id="a1", name="Long run")["name"] == "Long run"
+    patch = httpx_mock.get_requests(method="PATCH")[0]
+    assert patch.headers["If-Match"] == '"9"'
+    assert body(patch) == {"name": "Long run"}
 
-        assert format_pace(0.3) == "5:00 /km"
 
-    def test_fractional_seconds(self):
-        from endurain_mcp.tools.utils import format_pace
+def test_edit_activity_validates(call):
+    with pytest.raises(ValueError, match="at least one"):
+        call("edit_activity", activity_id="a1")
+    with pytest.raises(ValueError, match="visibility"):
+        call("edit_activity", activity_id="a1", visibility="friends")
 
-        # 4:30/km = 270 s/km = 0.27 s/m
-        assert format_pace(0.27) == "4:30 /km"
 
-    def test_none_returns_none(self):
-        from endurain_mcp.tools.utils import format_pace
+def test_delete_activity(call, httpx_mock):
+    httpx_mock.add_response(method="GET", url=url("/activities/a1"), json={"version": 1})
+    httpx_mock.add_response(method="DELETE", url=url("/activities/a1"), status_code=204)
+    assert call("delete_activity", activity_id="a1") == {"deleted": "a1"}
 
-        assert format_pace(None) is None
+
+def test_get_activity_laps_formats_pace(call, httpx_mock):
+    httpx_mock.add_response(
+        url=url("/activities/a1/laps"),
+        json={"items": [{"enhanced_avg_pace": 0.25}], "next": None},
+    )
+    assert call("get_activity_laps", activity_id="a1")[0]["enhanced_avg_pace_formatted"] == (
+        "4:10 /km"
+    )
+
+
+def test_get_distance_stats_aggregates_all_pages(call, httpx_mock):
+    httpx_mock.add_response(
+        url=url("/activities"),
+        json={
+            "items": [
+                {"activity_type": "run", "distance": 10000},
+                {"activity_type": "ride", "distance": 40500},
+            ],
+            "next": 2,
+        },
+    )
+    httpx_mock.add_response(
+        url=url("/activities"),
+        json={"items": [{"activity_type": "run", "distance": 5000}], "next": None},
+    )
+    stats = call("get_distance_stats", start_date="2026-01-01", end_date="2026-11-26")
+    assert stats["total_count"] == 3
+    assert stats["total_distance_km"] == 55.5
+    assert stats["per_type"]["run"] == {"count": 2, "distance_km": 15.0}
+
+
+def test_refresh_activities_returns_finished_job(call, httpx_mock):
+    httpx_mock.add_response(
+        method="POST",
+        url=url("/activities/refresh"),
+        status_code=202,
+        json={"id": "j1", "status": "succeeded", "activity_ids": ["a9"]},
+    )
+    assert call("refresh_activities")["activity_ids"] == ["a9"]

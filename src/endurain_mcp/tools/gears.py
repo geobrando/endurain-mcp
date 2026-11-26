@@ -5,270 +5,286 @@ from __future__ import annotations
 from mcp.server.fastmcp import FastMCP
 
 from endurain_mcp.client import EndurainClient
+from endurain_mcp.tools.utils import drop_none, page_result
+
+GEAR_TYPES = (
+    "bike",
+    "shoes",
+    "wetsuit",
+    "racquet",
+    "ski",
+    "snowboard",
+    "windsurf",
+    "water_sports_board",
+)
+
+
+def _money(value: float | None) -> str | None:
+    """Endurain takes prices as decimal strings with two decimals, e.g. "129.90"."""
+    return None if value is None else f"{value:.2f}"
+
+
+def _km_to_m(km: float | None) -> float | None:
+    return None if km is None else float(km) * 1000
 
 
 def register(mcp: FastMCP, client: EndurainClient) -> None:
     """Register all gear-related MCP tools."""
 
+    def _resolve_gear_id(gear_id: str | None, nickname: str | None) -> str:
+        if gear_id:
+            return gear_id
+        if not nickname:
+            raise ValueError("Provide gear_id or nickname")
+        matches = [
+            g
+            for g in client.iter_pages("/gears", {"nickname_contains": nickname})
+            if (g.get("nickname") or "").casefold() == nickname.casefold()
+        ]
+        if not matches:
+            raise ValueError(f"No gear with nickname '{nickname}'")
+        if len(matches) > 1:
+            raise ValueError(f"Several gears are named '{nickname}'; pass gear_id instead")
+        return matches[0]["id"]
+
     @mcp.tool()
-    def list_gears(page_number: int = 1, num_records: int = 20) -> list[dict]:
+    def list_gears(
+        page_number: int = 1,
+        num_records: int = 25,
+        active: bool | None = None,
+        gear_type: str | None = None,
+        nickname_contains: str | None = None,
+    ) -> dict:
         """
-        List gear items for the authenticated user (paginated).
+        List your gear with pagination.
 
         Args:
             page_number: Page index starting at 1.
-            num_records: Records per page.
+            num_records: Records per page (max 200).
+            active: Only active (true) or retired (false) gear.
+            gear_type: One of bike, shoes, wetsuit, racquet, ski, snowboard, windsurf,
+                water_sports_board.
+            nickname_contains: Substring search on the nickname.
 
         Returns:
-            List of gear objects (bikes, shoes, wetsuits, etc.).
+            {"items", "total", "page", "next_page"}. Distances are meters.
         """
-        result = client.get(f"/gears/page_number/{page_number}/num_records/{num_records}")
-        if isinstance(result, dict):
-            return result.get("records", [])
-        return result or []
+        params = drop_none(
+            page_number=page_number,
+            num_records=num_records,
+            active=active,
+            gear_type=gear_type,
+            nickname_contains=nickname_contains,
+        )
+        return page_result(client.get("/gears", params=params))
 
     @mcp.tool()
-    def get_gear(gear_id: int) -> dict:
+    def get_gear(gear_id: str) -> dict:
         """
-        Get a specific gear item by ID.
+        Get one gear item with its usage totals.
 
         Args:
-            gear_id: Numeric gear ID.
+            gear_id: Gear UUID.
 
         Returns:
             Gear object.
         """
-        return client.get(f"/gears/id/{gear_id}")
+        return client.get(f"/gears/{gear_id}")
 
     @mcp.tool()
     def create_gear(
         nickname: str,
-        gear_type: int,
+        gear_type: str,
         brand: str | None = None,
         model: str | None = None,
-        initial_kms: float | None = None,
+        acquired_on: str | None = None,
+        initial_km: float | None = None,
         purchase_value: float | None = None,
+        active: bool | None = None,
     ) -> dict:
         """
-        Create a new gear item.
-
-        Gear type codes:
-          1 = Bike, 2 = Shoes, 3 = Wetsuit, 4 = Ski, 5 = Snowboard,
-          6 = Kayak, 7 = Surfboard, 8 = Other
+        Create a gear item.
 
         Args:
-            nickname: Short display name for the gear (required, must be unique).
-            gear_type: Numeric type code (see above).
+            nickname: Display name, e.g. "Pegasus 41".
+            gear_type: One of bike, shoes, wetsuit, racquet, ski, snowboard, windsurf,
+                water_sports_board.
             brand: Brand name.
             model: Model name.
-            initial_kms: Pre-existing kilometres at registration.
-            purchase_value: Purchase price.
+            acquired_on: Date acquired (YYYY-MM-DD).
+            initial_km: Distance already on the gear before tracking, in kilometers.
+            purchase_value: Price in your currency setting, e.g. 129.90.
+            active: Whether the gear is in use (default true).
 
         Returns:
             Created gear object.
         """
-        payload: dict = {
-            "nickname": nickname,
-            "gear_type": gear_type,
-            "active": True,
-            "initial_kms": initial_kms if initial_kms is not None else 0,
-        }
-        for key, val in {
-            "brand": brand,
-            "model": model,
-            "purchase_value": purchase_value,
-        }.items():
-            if val is not None:
-                payload[key] = val
+        if gear_type not in GEAR_TYPES:
+            raise ValueError(f"gear_type must be one of {', '.join(GEAR_TYPES)}")
+        payload = drop_none(
+            nickname=nickname,
+            gear_type=gear_type,
+            brand=brand,
+            model=model,
+            acquired_on=acquired_on,
+            initial_distance=_km_to_m(initial_km),
+            purchase_value=_money(purchase_value),
+            active=active,
+        )
         return client.post("/gears", json=payload)
 
     @mcp.tool()
     def edit_gear(
-        gear_id: int | None = None,
+        gear_id: str | None = None,
         current_nickname: str | None = None,
+        nickname: str | None = None,
         brand: str | None = None,
         model: str | None = None,
-        nickname: str | None = None,
+        acquired_on: str | None = None,
         active: bool | None = None,
-        initial_kms: float | None = None,
+        initial_km: float | None = None,
         purchase_value: float | None = None,
     ) -> dict:
         """
-        Edit a gear item. Only the fields you supply will be changed.
+        Edit a gear item. Only the fields you supply are changed.
 
-        Identify the gear by gear_id OR current_nickname (case-insensitive).
-        If both are given, gear_id takes precedence.
+        Identify the gear by gear_id or by its exact current_nickname.
 
         Args:
-            gear_id: Numeric gear ID.
-            current_nickname: Current nickname to look up the gear (if ID unknown).
+            gear_id: Gear UUID.
+            current_nickname: The gear's current nickname, used when gear_id is unknown.
+            nickname: New nickname.
             brand: New brand.
             model: New model.
-            nickname: New nickname to set.
-            active: Active status.
-            initial_kms: Pre-existing kilometres.
-            purchase_value: Purchase price.
+            acquired_on: New acquisition date (YYYY-MM-DD).
+            active: Set false to retire the gear.
+            initial_km: Distance before tracking, in kilometers.
+            purchase_value: Price in your currency setting, e.g. 129.90.
 
         Returns:
             Updated gear object.
         """
-        if gear_id is None and current_nickname is None:
-            raise ValueError("Provide either gear_id or current_nickname")
-
-        if gear_id is None:
-            needle = (current_nickname or "").lower()
-            page, found = 1, None
-            while True:
-                result = client.get(f"/gears/page_number/{page}/num_records/100")
-                records = result.get("records", []) if isinstance(result, dict) else (result or [])
-                for g in records:
-                    if g.get("nickname", "").lower() == needle:
-                        found = g
-                        break
-                if found or len(records) < 100:
-                    break
-                page += 1
-            if not found:
-                raise ValueError(f"No gear found with nickname '{current_nickname}'")
-            gear_id = found["id"]
-
-        # Fetch current values to satisfy required fields (nickname, gear_type)
-        current = client.get(f"/gears/id/{gear_id}")
-        payload: dict = {
-            "id": gear_id,
-            "nickname": current.get("nickname"),
-            "gear_type": current.get("gear_type"),
-        }
-        for key, val in {
-            "brand": brand,
-            "model": model,
-            "nickname": nickname,
-            "active": active,
-            "initial_kms": initial_kms,
-            "purchase_value": purchase_value,
-        }.items():
-            if val is not None:
-                payload[key] = val
-        return client.put(f"/gears/{gear_id}", json=payload)
+        gid = _resolve_gear_id(gear_id, current_nickname)
+        payload = drop_none(
+            nickname=nickname,
+            brand=brand,
+            model=model,
+            acquired_on=acquired_on,
+            active=active,
+            initial_distance=_km_to_m(initial_km),
+            purchase_value=_money(purchase_value),
+        )
+        if not payload:
+            raise ValueError("Supply at least one field to change")
+        return client.patch_versioned(f"/gears/{gid}", payload)
 
     @mcp.tool()
-    def delete_gear(gear_id: int | None = None, nickname: str | None = None) -> dict:
+    def delete_gear(gear_id: str | None = None, nickname: str | None = None) -> dict:
         """
-        Delete a gear item by ID or nickname.
+        Delete a gear item, identified by gear_id or exact nickname.
 
-        Provide either gear_id or nickname — nickname lookup is case-insensitive.
-        If both are given, gear_id takes precedence.
+        Deletion runs in the background; activities that used the gear are unlinked.
 
         Args:
-            gear_id: Numeric gear ID.
-            nickname: Gear nickname (searches all pages to resolve the ID).
+            gear_id: Gear UUID.
+            nickname: Exact gear nickname.
 
         Returns:
-            Confirmation message.
+            Deletion status from the server.
         """
-        if gear_id is None and nickname is None:
-            raise ValueError("Provide either gear_id or nickname")
-
-        if gear_id is None:
-            # Resolve nickname → ID
-            needle = (nickname or "").lower()
-            page, found = 1, None
-            while True:
-                result = client.get(f"/gears/page_number/{page}/num_records/100")
-                records = result.get("records", []) if isinstance(result, dict) else (result or [])
-                for g in records:
-                    if g.get("nickname", "").lower() == needle:
-                        found = g
-                        break
-                if found or len(records) < 100:
-                    break
-                page += 1
-            if not found:
-                raise ValueError(f"No gear found with nickname '{nickname}'")
-            gear_id = found["id"]
-
-        return client.delete(f"/gears/{gear_id}")
+        gid = _resolve_gear_id(gear_id, nickname)
+        return client.delete_versioned(f"/gears/{gid}") or {"deleted": gid}
 
     @mcp.tool()
-    def list_gear_components(gear_id: int) -> list[dict]:
+    def list_gear_components(gear_id: str, active: bool | None = None) -> list[dict]:
         """
-        List components attached to a gear item.
+        List the components of a gear item (chain, tyres, ...), with their wear.
 
         Args:
-            gear_id: Parent gear ID.
+            gear_id: Parent gear UUID.
+            active: Only active (true) or retired (false) components.
 
         Returns:
-            List of gear component objects.
+            List of components. An empty list also means the gear does not exist.
         """
-        return client.get(f"/gear_components/gear_id/{gear_id}") or []
+        return list(client.iter_pages(f"/gears/{gear_id}/components", drop_none(active=active)))
+
+    @mcp.tool()
+    def list_gear_component_types() -> dict:
+        """
+        List the component types valid for each gear type.
+
+        Returns:
+            The server's component type catalogue.
+        """
+        return client.get("/gear-components/types")
 
     @mcp.tool()
     def create_gear_component(
-        gear_id: int,
+        gear_id: str,
         type: str,
         brand: str,
         model: str,
-        purchase_date: str,
+        purchase_date: str | None = None,
         retired_date: str | None = None,
+        expected_usage: int | None = None,
+        purchase_value: float | None = None,
     ) -> dict:
         """
         Add a component to a gear item.
 
         Args:
-            gear_id: Parent gear ID.
-            type: Component type label (e.g. "chain", "tyre", "brake_pad").
-            brand: Brand name (required).
-            model: Model name (required).
-            purchase_date: Purchase date (YYYY-MM-DD, required).
+            gear_id: Parent gear UUID.
+            type: Component type valid for the gear (see list_gear_component_types).
+            brand: Component brand.
+            model: Component model.
+            purchase_date: Purchase date (YYYY-MM-DD).
             retired_date: Retirement date (YYYY-MM-DD).
+            expected_usage: Wear threshold: meters for distance-tracked gear, seconds
+                for time-tracked gear.
+            purchase_value: Price in your currency setting, e.g. 34.99.
 
         Returns:
-            Created gear component object.
+            Created component.
         """
-        me = client.get("/profile")
-        payload: dict = {
-            "gear_id": gear_id,
-            "user_id": me["id"],
-            "type": type,
-            "brand": brand,
-            "model": model,
-            "purchase_date": purchase_date,
-        }
-        if retired_date is not None:
-            payload["retired_date"] = retired_date
-        return client.post("/gear_components", json=payload)
+        payload = drop_none(
+            gear_id=gear_id,
+            type=type,
+            brand=brand,
+            model=model,
+            purchase_date=purchase_date,
+            retired_date=retired_date,
+            expected_usage=expected_usage,
+            purchase_value=_money(purchase_value),
+        )
+        return client.post("/gear-components", json=payload)
 
     @mcp.tool()
-    def delete_gear_component(component_id: int) -> dict:
+    def delete_gear_component(component_id: str) -> dict:
         """
         Delete a gear component.
 
         Args:
-            component_id: ID to delete.
+            component_id: Component UUID.
 
         Returns:
-            Confirmation message.
+            Confirmation.
         """
-        return client.delete(f"/gear_components/{component_id}")
+        client.delete_versioned(f"/gear-components/{component_id}")
+        return {"deleted": component_id}
 
     @mcp.tool()
-    def get_activities_by_gear(
-        gear_id: int, page_number: int = 1, num_records: int = 20
-    ) -> list[dict]:
+    def get_activities_by_gear(gear_id: str, page_number: int = 1, num_records: int = 25) -> dict:
         """
-        List all activities that used a specific gear item (paginated).
+        List your activities recorded with a gear item.
 
         Args:
-            gear_id: Gear ID.
+            gear_id: Gear UUID.
             page_number: Page index starting at 1.
-            num_records: Records per page.
+            num_records: Records per page (max 200).
 
         Returns:
-            List of activity objects.
+            {"items", "total", "page", "next_page"}.
         """
-        return (
-            client.get(
-                f"/activities/gear/{gear_id}/page_number/{page_number}/num_records/{num_records}"
-            )
-            or []
-        )
+        params = {"gear_id": gear_id, "page_number": page_number, "num_records": num_records}
+        return page_result(client.get("/activities", params=params))

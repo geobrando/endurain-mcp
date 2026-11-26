@@ -1,11 +1,11 @@
-"""Endurain API HTTP client with automatic token management."""
+"""Endurain v0.21 API HTTP client, authenticated with an API key."""
 
 from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -14,159 +14,226 @@ _log = logging.getLogger(__name__)
 
 
 API_PREFIX = "/api/v1"
-CLIENT_TYPE = "mobile"
+MAX_NUM_RECORDS = 200
+JOB_FINAL_STATES = frozenset({"succeeded", "failed"})
 
 
-class AuthenticationError(Exception):
-    """Raised when authentication against Endurain fails."""
+class EndurainError(Exception):
+    """An error response from Endurain, parsed from its RFC 9457 problem document."""
+
+    def __init__(
+        self,
+        status: int,
+        detail: str,
+        type_: str | None = None,
+        request_id: str | None = None,
+        errors: list | None = None,
+        missing_scopes: list | None = None,
+    ) -> None:
+        self.status = status
+        self.detail = detail
+        self.type = type_
+        self.request_id = request_id
+        self.errors = errors
+        self.missing_scopes = missing_scopes
+        parts = [f"HTTP {status}"]
+        if type_ and type_ != "about:blank":
+            parts.append(type_.removeprefix("urn:endurain:error:"))
+        msg = f"{' '.join(parts)}: {detail}"
+        if missing_scopes:
+            msg += f" (API key lacks scope: {', '.join(missing_scopes)})"
+        if errors:
+            msg += f" {errors}"
+        if request_id:
+            msg += f" [request_id={request_id}]"
+        super().__init__(msg)
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> "EndurainError":
+        body: dict = {}
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except ValueError:
+            pass
+        return cls(
+            status=response.status_code,
+            detail=str(body.get("detail") or response.reason_phrase or "request failed"),
+            type_=body.get("type"),
+            request_id=body.get("request_id"),
+            errors=body.get("errors"),
+            missing_scopes=body.get("missing_scopes"),
+        )
+
+
+class AuthenticationError(EndurainError):
+    """The API key was refused (missing, revoked, expired or malformed)."""
 
 
 class EndurainClient:
     """
-    Thread-safe HTTP client for the Endurain REST API.
+    HTTP client for the Endurain v0.21 REST API.
 
-    Handles OAuth2 password-flow authentication for mobile clients,
-    automatic token refresh on expiry, and progressive re-login on
-    refresh-token expiry.
+    Authenticates every request with an API key in the `X-API-Key` header, so there
+    is no login, token refresh or session to manage. Create the key in Endurain under
+    Settings -> Security -> API keys and grant it the scopes the tools need.
 
     Configuration is read from environment variables:
-        ENDURAIN_BASE_URL  – Base URL of the Endurain instance (required)
-        ENDURAIN_USERNAME  – Login username (required)
-        ENDURAIN_PASSWORD  – Login password (required)
+        ENDURAIN_BASE_URL  - Base URL of the Endurain instance (required)
+        ENDURAIN_API_KEY   - API key, `endurain_...` (required)
     """
 
     def __init__(
         self,
         base_url: str | None = None,
-        username: str | None = None,
-        password: str | None = None,
+        api_key: str | None = None,
+        job_timeout: float = 60.0,
     ) -> None:
         self._base_url = (base_url or os.environ.get("ENDURAIN_BASE_URL", "")).rstrip("/")
-        self._username = username or os.environ.get("ENDURAIN_USERNAME", "")
-        self._password = password or os.environ.get("ENDURAIN_PASSWORD", "")
+        api_key = api_key or os.environ.get("ENDURAIN_API_KEY", "")
 
         if not self._base_url:
             raise ValueError("ENDURAIN_BASE_URL must be set")
-        if not self._username:
-            raise ValueError("ENDURAIN_USERNAME must be set")
-        if not self._password:
-            raise ValueError("ENDURAIN_PASSWORD must be set")
+        if not api_key:
+            raise ValueError("ENDURAIN_API_KEY must be set")
 
-        self._access_token: str | None = None
-        self._refresh_token: str | None = None
-        self._expires_at: float = 0.0  # epoch seconds
-        self._lock = threading.Lock()
-
+        self.job_timeout = job_timeout
         self._http = httpx.Client(
             base_url=self._base_url,
             timeout=30.0,
-            headers={"X-Client-Type": CLIENT_TYPE},
+            headers={"X-API-Key": api_key, "Accept": "application/json"},
         )
 
     # ------------------------------------------------------------------
-    # Authentication
+    # Core request
     # ------------------------------------------------------------------
 
-    def _login(self) -> None:
-        """Perform username/password login and store tokens."""
-        response = self._http.post(
-            f"{API_PREFIX}/auth/login",
-            data={"username": self._username, "password": self._password},
-        )
-        if response.status_code != 200:
-            _log.debug("Login error response: %s", response.text)
-            raise AuthenticationError(f"Login failed (HTTP {response.status_code})")
-        data = response.json()
-        self._store_tokens(data)
-
-    def _refresh(self) -> bool:
-        """
-        Try to refresh the access token using the stored refresh token.
-
-        Returns True on success, False when the refresh token has expired
-        (caller should fall back to full re-login).
-        """
-        if not self._refresh_token:
-            return False
-        response = self._http.post(
-            f"{API_PREFIX}/auth/refresh",
-            headers={"Authorization": f"Bearer {self._refresh_token}"},
-        )
-        if response.status_code == 401:
-            # Refresh token expired – need a new login
-            return False
-        if response.status_code != 200:
-            _log.debug("Token refresh error response: %s", response.text)
-            raise AuthenticationError(f"Token refresh failed (HTTP {response.status_code})")
-        data = response.json()
-        self._store_tokens(data)
-        return True
-
-    def _store_tokens(self, data: dict[str, Any]) -> None:
-        self._access_token = data["access_token"]
-        self._refresh_token = data.get("refresh_token")
-        expires_in: int = data.get("expires_in", 900)
-        # Subtract 30 s as a safety buffer
-        self._expires_at = time.monotonic() + max(expires_in - 30, 0)
-
-    def _ensure_authenticated(self) -> str:
-        """Return a valid access token, refreshing or re-logging-in as needed."""
-        with self._lock:
-            now = time.monotonic()
-            if self._access_token and now < self._expires_at:
-                return self._access_token  # still valid
-
-            # Try to refresh first (cheaper than full login)
-            if self._refresh_token:
-                if self._refresh():
-                    return self._access_token  # type: ignore[return-value]
-
-            # Fall back to full login
-            self._login()
-            return self._access_token  # type: ignore[return-value]
-
-    # ------------------------------------------------------------------
-    # HTTP helpers
-    # ------------------------------------------------------------------
-
-    def _auth_headers(self) -> dict[str, str]:
-        token = self._ensure_authenticated()
-        return {"Authorization": f"Bearer {token}"}
-
-    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        """Execute a request, retrying once on 401 (token invalidated server-side)."""
-        headers = self._auth_headers()
-        headers.update(kwargs.pop("headers", {}))
+    def request(
+        self, method: str, path: str, *, if_match: str | None = None, **kwargs: Any
+    ) -> httpx.Response:
+        """Send a request and return the raw response, raising EndurainError on 4xx/5xx."""
+        headers = dict(kwargs.pop("headers", None) or {})
+        if if_match is not None:
+            headers["If-Match"] = if_match
         response = self._http.request(method, f"{API_PREFIX}{path}", headers=headers, **kwargs)
-
         if response.status_code == 401:
-            # Force re-login and retry exactly once
-            with self._lock:
-                self._access_token = None
-                self._expires_at = 0.0
-            headers = self._auth_headers()
-            response = self._http.request(method, f"{API_PREFIX}{path}", headers=headers, **kwargs)
+            raise AuthenticationError.from_response(response)
+        if response.status_code >= 400:
+            raise EndurainError.from_response(response)
+        return response
 
-        response.raise_for_status()
-        # Some endpoints return 204 No Content or an empty body
+    @staticmethod
+    def _body(response: httpx.Response) -> Any:
         if response.status_code == 204 or not response.content.strip():
             return None
         try:
             return response.json()
-        except Exception:
+        except ValueError:
             return None
 
     def get(self, path: str, **kwargs: Any) -> Any:
-        return self._request("GET", path, **kwargs)
+        return self._body(self.request("GET", path, **kwargs))
 
     def post(self, path: str, **kwargs: Any) -> Any:
-        return self._request("POST", path, **kwargs)
+        return self._body(self.request("POST", path, **kwargs))
 
     def put(self, path: str, **kwargs: Any) -> Any:
-        return self._request("PUT", path, **kwargs)
+        return self._body(self.request("PUT", path, **kwargs))
+
+    def patch(self, path: str, **kwargs: Any) -> Any:
+        return self._body(self.request("PATCH", path, **kwargs))
 
     def delete(self, path: str, **kwargs: Any) -> Any:
-        return self._request("DELETE", path, **kwargs)
+        return self._body(self.request("DELETE", path, **kwargs))
+
+    # ------------------------------------------------------------------
+    # Optimistic concurrency (ETag / If-Match)
+    # ------------------------------------------------------------------
+
+    def get_versioned(self, path: str) -> tuple[Any, str]:
+        """GET a record and return (body, etag) for a later If-Match write."""
+        response = self.request("GET", path)
+        body = self._body(response)
+        etag = response.headers.get("ETag")
+        if not etag and isinstance(body, dict) and body.get("version") is not None:
+            etag = f'"{body["version"]}"'
+        if not etag:
+            raise EndurainError(response.status_code, f"{path} returned no ETag or version")
+        return body, etag
+
+    def write_versioned(
+        self, method: str, path: str, *, read_path: str | None = None, **kwargs: Any
+    ) -> Any:
+        """
+        Read the record's current version, then send the write with If-Match.
+
+        A 412 means the record changed between the read and the write; the change is
+        re-applied once on top of the fresh version, as the API docs prescribe. `read_path`
+        is where the record is read when it differs from the write path.
+        """
+        for attempt in (1, 2):
+            _, etag = self.get_versioned(read_path or path)
+            try:
+                return self._body(self.request(method, path, if_match=etag, **kwargs))
+            except EndurainError as exc:
+                if exc.status != 412 or attempt == 2:
+                    raise
+                _log.debug("412 on %s %s, retrying on the fresh version", method, path)
+        raise AssertionError("unreachable")
+
+    def patch_versioned(self, path: str, json: dict, **kwargs: Any) -> Any:
+        return self.write_versioned("PATCH", path, json=json, **kwargs)
+
+    def put_versioned(self, path: str, json: dict, **kwargs: Any) -> Any:
+        return self.write_versioned("PUT", path, json=json, **kwargs)
+
+    def delete_versioned(self, path: str, **kwargs: Any) -> Any:
+        return self.write_versioned("DELETE", path, **kwargs)
+
+    # ------------------------------------------------------------------
+    # Pagination
+    # ------------------------------------------------------------------
+
+    def iter_pages(
+        self, path: str, params: dict | None = None, num_records: int = MAX_NUM_RECORDS
+    ) -> Iterator[dict]:
+        """Yield every item of a numbered-page list, following `next` until it is null."""
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        page: int | None = 1
+        while page is not None:
+            body = (
+                self.get(path, params={**params, "page_number": page, "num_records": num_records})
+                or {}
+            )
+            yield from body.get("items") or []
+            page = body.get("next")
+
+    # ------------------------------------------------------------------
+    # Background jobs
+    # ------------------------------------------------------------------
+
+    def wait_for_job(self, job: dict, timeout: float | None = None) -> dict:
+        """
+        Poll `GET /jobs/{id}` until the job succeeds or fails, or the timeout passes.
+
+        Returns the last job state read; a job still `queued`/`running` at the timeout
+        is returned as-is, and can be read again later with its id.
+        """
+        timeout = self.job_timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        delay = 1.0
+        while job.get("status") not in JOB_FINAL_STATES:
+            if time.monotonic() + delay > deadline:
+                break
+            time.sleep(delay)
+            response = self.request("GET", f"/jobs/{job['id']}")
+            job = self._body(response) or job
+            try:
+                delay = min(max(float(response.headers.get("Retry-After", 2)), 1.0), 10.0)
+            except ValueError:
+                delay = 2.0
+        return job
 
     # ------------------------------------------------------------------
     # Lifecycle

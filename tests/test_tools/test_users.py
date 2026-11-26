@@ -1,73 +1,44 @@
-"""Tests for user, session, and follower tools."""
+"""Tests for user and follower tools."""
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
 
-from endurain_mcp.client import EndurainClient
+from ..conftest import params, url
 
 
-@pytest.fixture()
-def mock_client():
-    return MagicMock(spec=EndurainClient)
+def test_dropped_admin_tools_are_not_registered(server):
+    for name in ("create_user", "edit_user", "delete_user", "list_sessions", "delete_session"):
+        assert server._tool_manager.get_tool(name) is None
 
 
-class TestUsers:
-    def test_get_me(self, mock_client):
-        mock_client.get.return_value = {"id": 1, "username": "admin"}
-        result = mock_client.get("/users/me")
-        assert result["username"] == "admin"
-
-    def test_list_users(self, mock_client):
-        mock_client.get.return_value = [{"id": 1}, {"id": 2}]
-        result = mock_client.get("/users/page_number/1/num_records/20") or []
-        assert len(result) == 2
-
-    def test_get_user(self, mock_client):
-        mock_client.get.return_value = {"id": 2, "username": "alice"}
-        result = mock_client.get("/users/2")
-        assert result["username"] == "alice"
-
-    def test_create_user(self, mock_client):
-        mock_client.post.return_value = {"id": 3, "username": "bob"}
-        result = mock_client.post(
-            "/users/create",
-            json={"username": "bob", "email": "bob@x.com", "password": "s3cr3t"},
-        )
-        assert result["username"] == "bob"
-
-    def test_delete_user(self, mock_client):
-        mock_client.delete.return_value = {"detail": "User 3 deleted"}
-        result = mock_client.delete("/users/3/delete")
-        assert "deleted" in result["detail"]
+def test_list_users_requires_a_filter(call):
+    with pytest.raises(ValueError, match="username"):
+        call("list_users")
+    with pytest.raises(ValueError, match="3 characters"):
+        call("list_users", username_contains="ab")
 
 
-class TestSessions:
-    def test_list_sessions(self, mock_client):
-        mock_client.get.return_value = [{"id": "abc-123"}]
-        result = mock_client.get("/sessions") or []
-        assert result[0]["id"] == "abc-123"
-
-    def test_delete_session(self, mock_client):
-        mock_client.delete.return_value = {"detail": "Session deleted"}
-        mock_client.delete("/sessions/abc-123/delete")
-        mock_client.delete.assert_called_once_with("/sessions/abc-123/delete")
+def test_list_users(call, httpx_mock):
+    httpx_mock.add_response(url=url("/users"), json={"items": [{"id": "u2"}], "total": 1})
+    assert call("list_users", username_contains="ann")["items"] == [{"id": "u2"}]
+    assert params(httpx_mock.get_request())["username_contains"] == "ann"
 
 
-class TestFollowers:
-    def test_list_followers(self, mock_client):
-        mock_client.get.return_value = [{"follower_id": 2}]
-        result = mock_client.get("/followers/1") or []
-        assert result[0]["follower_id"] == 2
+def test_list_followers_defaults_to_me(call, httpx_mock, me):
+    httpx_mock.add_response(url=url("/users/u-me/followers"), json={"items": [], "next": None})
+    assert call("list_followers", accepted_only=True) == []
+    req = httpx_mock.get_requests(url=url("/users/u-me/followers"))[0]
+    assert params(req)["accepted_only"] == "true"
 
-    def test_follow_user(self, mock_client):
-        mock_client.post.return_value = {"detail": "Now following"}
-        result = mock_client.post("/followers/2/add")
-        assert result is not None
 
-    def test_unfollow_user(self, mock_client):
-        mock_client.delete.return_value = {"detail": "Unfollowed"}
-        mock_client.delete("/followers/2/delete")
-        mock_client.delete.assert_called_once_with("/followers/2/delete")
+def test_follow_user(call, httpx_mock):
+    httpx_mock.add_response(
+        method="POST", url=url("/users/u2/followers"), json={"status": "pending"}
+    )
+    assert call("follow_user", user_id="u2") == {"status": "pending"}
+
+
+def test_unfollow_user_deletes_my_follow(call, httpx_mock, me):
+    httpx_mock.add_response(method="DELETE", url=url("/users/u2/followers/u-me"), status_code=204)
+    assert call("unfollow_user", user_id="u2") == {"unfollowed": "u2"}

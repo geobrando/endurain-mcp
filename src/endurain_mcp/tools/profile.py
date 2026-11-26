@@ -1,51 +1,75 @@
-"""MCP tools for Endurain profile, goals, notifications, and server settings."""
+"""MCP tools for Endurain profile, goals, default gear, notifications and server settings."""
 
 from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
 
 from endurain_mcp.client import EndurainClient
+from endurain_mcp.tools.utils import drop_none
+
+_INTERVALS = {"daily", "weekly", "monthly", "yearly"}
+_GOAL_ACTIVITY_TYPES = {"run", "bike", "swim", "walk", "strength", "cardio"}
+_GOAL_TYPES = {
+    "calories": "goal_calories",
+    "activities": "goal_activities_number",
+    "distance": "goal_distance",
+    "elevation": "goal_elevation",
+    "duration": "goal_duration",
+}
+_DEFAULT_GEAR_FIELDS = {
+    "run_gear_id",
+    "trail_run_gear_id",
+    "virtual_run_gear_id",
+    "ride_gear_id",
+    "gravel_ride_gear_id",
+    "mtb_ride_gear_id",
+    "virtual_ride_gear_id",
+    "ows_gear_id",
+    "walk_gear_id",
+    "hike_gear_id",
+    "tennis_gear_id",
+    "alpine_ski_gear_id",
+    "nordic_ski_gear_id",
+    "snowboard_gear_id",
+    "windsurf_gear_id",
+}
 
 
 def register(mcp: FastMCP, client: EndurainClient) -> None:
-    """Register profile, goals, notifications, and server-settings tools."""
+    """Register profile, goal, notification and settings MCP tools."""
 
-    # ----------------------------------------------------------------- Goals
+    # ------------------------------------------------------------------
+    # Goals
+    # ------------------------------------------------------------------
 
     @mcp.tool()
     def list_goals() -> list[dict]:
         """
-        List the fitness goal definitions for the authenticated user.
-
-        Returns targets only (e.g. "run 100 km per month") — no progress data.
-        To check how much of a goal has been achieved, use get_goal_progress instead.
+        List your training goals.
 
         Returns:
-            List of goal objects.
+            List of goals: interval, activity_type, goal_type and the goal_* target.
         """
-        return client.get("/profile/goals") or []
+        return list(client.iter_pages("/profile/goals"))
 
     @mcp.tool()
     def get_goal_progress() -> list[dict]:
         """
-        Return current progress toward all fitness goals for the authenticated user.
+        Get progress towards each goal for its current period.
 
-        Use this tool when the user asks about goal progress, remaining runs/km,
-        whether they are on track, or how to reach their targets this week/month/year.
-
-        Each entry contains:
-          - interval: "daily", "weekly", "monthly", or "yearly"
-          - activity_type: e.g. "run", "bike"
-          - goal_type: "distance", "duration", "elevation", "calories", "activities"
-          - goal_* : the target value (goal_distance in meters, goal_activities_number, etc.)
-          - total_* : progress so far (total_distance in meters, total_activities_number, etc.)
-          - percentage_completed: 0-100
-          - start_date / end_date: period boundaries
+        Each entry has:
+          - interval: "daily", "weekly", "monthly" or "yearly"
+          - activity_type: "run", "bike", "swim", "walk", "strength" or "cardio"
+          - goal_type: "distance", "duration", "elevation", "calories" or "activities"
+          - start_date / end_date of the period
+          - percentage_completed (0-100)
+          - total_* achieved and goal_* target (distance and elevation in meters,
+            duration in seconds)
 
         Returns:
-            List of UsersGoalProgress objects.
+            List of goal progress objects.
         """
-        return client.get("/profile/goals/results") or []
+        return list(client.iter_pages("/profile/goals/results"))
 
     @mcp.tool()
     def create_goal(
@@ -59,23 +83,12 @@ def register(mcp: FastMCP, client: EndurainClient) -> None:
         goal_activities_number: int | None = None,
     ) -> dict:
         """
-        Create a fitness goal.
-
-        interval values: "daily", "weekly", "monthly", "yearly"
-        activity_type values: "run", "bike", "swim", "walk", "strength", "cardio"
-        goal_type values: "distance", "duration", "elevation", "calories", "activities"
-
-        Set exactly one goal value matching the goal_type:
-          - goal_type="distance"   → goal_distance in meters (e.g. 100000 = 100 km)
-          - goal_type="duration"   → goal_duration in seconds
-          - goal_type="elevation"  → goal_elevation in meters
-          - goal_type="calories"   → goal_calories in kcal
-          - goal_type="activities" → goal_activities_number (count)
+        Create a training goal. Set the goal_* field that matches goal_type.
 
         Args:
-            interval: Recurrence interval ("daily", "weekly", "monthly", "yearly").
-            activity_type: Activity type ("run", "bike", "swim", "walk", "strength", "cardio").
-            goal_type: Metric to track ("distance", "duration", "elevation", "calories", "activities").
+            interval: "daily", "weekly", "monthly" or "yearly".
+            activity_type: "run", "bike", "swim", "walk", "strength" or "cardio".
+            goal_type: "distance", "duration", "elevation", "calories" or "activities".
             goal_distance: Target distance in meters.
             goal_duration: Target duration in seconds.
             goal_elevation: Target elevation gain in meters.
@@ -83,200 +96,125 @@ def register(mcp: FastMCP, client: EndurainClient) -> None:
             goal_activities_number: Target number of activities.
 
         Returns:
-            Created goal object.
+            Created goal.
         """
-        payload: dict = {
-            "interval": interval,
-            "activity_type": activity_type,
-            "goal_type": goal_type,
-        }
-        for key, val in {
-            "goal_distance": goal_distance,
-            "goal_duration": goal_duration,
-            "goal_elevation": goal_elevation,
-            "goal_calories": goal_calories,
-            "goal_activities_number": goal_activities_number,
-        }.items():
-            if val is not None:
-                payload[key] = val
+        if interval not in _INTERVALS:
+            raise ValueError(f"interval must be one of {sorted(_INTERVALS)}")
+        if activity_type not in _GOAL_ACTIVITY_TYPES:
+            raise ValueError(f"activity_type must be one of {sorted(_GOAL_ACTIVITY_TYPES)}")
+        if goal_type not in _GOAL_TYPES:
+            raise ValueError(f"goal_type must be one of {sorted(_GOAL_TYPES)}")
+        payload = drop_none(
+            interval=interval,
+            activity_type=activity_type,
+            goal_type=goal_type,
+            goal_distance=goal_distance,
+            goal_duration=goal_duration,
+            goal_elevation=goal_elevation,
+            goal_calories=goal_calories,
+            goal_activities_number=goal_activities_number,
+        )
+        if _GOAL_TYPES[goal_type] not in payload:
+            raise ValueError(f"goal_type '{goal_type}' needs {_GOAL_TYPES[goal_type]}")
         return client.post("/profile/goals", json=payload)
 
     @mcp.tool()
-    def delete_goal(goal_id: int) -> dict:
+    def delete_goal(goal_id: str) -> dict:
         """
-        Delete a fitness goal.
+        Delete a training goal.
 
         Args:
-            goal_id: ID to delete.
+            goal_id: Goal UUID.
 
         Returns:
-            Confirmation message.
+            Confirmation.
         """
-        return client.delete(f"/profile/goals/{goal_id}")
+        client.delete_versioned(f"/profile/goals/{goal_id}")
+        return {"deleted": goal_id}
 
-    # --------------------------------------------------------- Default gear
+    # ------------------------------------------------------------------
+    # Default gear
+    # ------------------------------------------------------------------
 
     @mcp.tool()
-    def get_default_gear() -> dict | None:
+    def get_default_gear() -> dict:
         """
-        Get default gear assignments per activity type.
+        Get the gear assigned by default to new activities of each type.
 
         Returns:
-            Default-gear object mapping activity types to gear IDs
-            (run_gear_id, ride_gear_id, walk_gear_id, etc.).
+            Dict with one *_gear_id field (gear UUID or null) per activity type:
+            run, trail_run, virtual_run, ride, gravel_ride, mtb_ride, virtual_ride,
+            ows (open water swim), walk, hike, tennis, alpine_ski, nordic_ski,
+            snowboard, windsurf.
         """
-        return client.get("/profile/default_gear")
-
-    _VALID_GEAR_FIELDS = {
-        "run_gear_id",
-        "trail_run_gear_id",
-        "virtual_run_gear_id",
-        "ride_gear_id",
-        "gravel_ride_gear_id",
-        "mtb_ride_gear_id",
-        "virtual_ride_gear_id",
-        "ows_gear_id",
-        "walk_gear_id",
-        "hike_gear_id",
-        "tennis_gear_id",
-        "alpine_ski_gear_id",
-        "nordic_ski_gear_id",
-        "snowboard_gear_id",
-        "windsurf_gear_id",
-    }
+        return client.get("/profile/default-gear")
 
     @mcp.tool()
-    def set_default_gear(activity_type_field: str, gear_id: int | None) -> dict:
+    def set_default_gear(activity_type_field: str, gear_id: str | None) -> dict:
         """
-        Set or clear a default gear for an activity type.
-
-        activity_type_field must be one of:
-          run_gear_id, trail_run_gear_id, virtual_run_gear_id,
-          ride_gear_id, gravel_ride_gear_id, mtb_ride_gear_id, virtual_ride_gear_id,
-          ows_gear_id, walk_gear_id, hike_gear_id, tennis_gear_id,
-          alpine_ski_gear_id, nordic_ski_gear_id, snowboard_gear_id, windsurf_gear_id
+        Set or clear the default gear for one activity type.
 
         Args:
-            activity_type_field: The field name to set (e.g. "run_gear_id").
-            gear_id: Gear ID to assign, or null to clear.
+            activity_type_field: The field to set, e.g. "run_gear_id" or
+                "ride_gear_id" (see get_default_gear for all fields).
+            gear_id: Gear UUID, or null to clear the default.
 
         Returns:
-            Updated default-gear object.
+            Updated default gear settings.
         """
-        if activity_type_field not in _VALID_GEAR_FIELDS:
+        if activity_type_field not in _DEFAULT_GEAR_FIELDS:
             raise ValueError(
-                f"Invalid activity_type_field '{activity_type_field}'. "
-                f"Allowed: {', '.join(sorted(_VALID_GEAR_FIELDS))}"
+                f"activity_type_field must be one of {', '.join(sorted(_DEFAULT_GEAR_FIELDS))}"
             )
-        # Fetch current to merge (all fields required by API)
-        current = client.get("/profile/default_gear")
-        me = client.get("/profile")
-        payload = {**current, "user_id": me["id"], activity_type_field: gear_id}
-        return client.put("/profile/default_gear", json=payload)
+        return client.patch_versioned("/profile/default-gear", {activity_type_field: gear_id})
 
-    # --------------------------------------------------------- Notifications
+    # ------------------------------------------------------------------
+    # Notifications
+    # ------------------------------------------------------------------
 
     @mcp.tool()
-    def list_notifications(page_number: int = 1, num_records: int = 50) -> list[dict]:
+    def list_notifications(
+        num_records: int = 25, unread_only: bool = False, cursor: str | None = None
+    ) -> dict:
         """
-        List notifications for the authenticated user (paginated).
+        List your notifications, newest first.
 
         Args:
-            page_number: Page index starting at 1.
-            num_records: Records per page.
+            num_records: Records per page (max 200).
+            unread_only: Only unread notifications.
+            cursor: `next_cursor` from a previous call, to read the next page.
 
         Returns:
-            List of notification objects.
+            {"items", "next_cursor"}; next_cursor is null on the last page.
         """
-        return (
-            client.get(f"/notifications/page_number/{page_number}/num_records/{num_records}") or []
-        )
+        params = drop_none(num_records=num_records, unread_only=unread_only, cursor=cursor)
+        body = client.get("/notifications", params=params) or {}
+        return {"items": body.get("items") or [], "next_cursor": body.get("next_cursor")}
 
     @mcp.tool()
-    def mark_notification_read(notification_id: int) -> dict:
+    def mark_notification_read(notification_id: str) -> dict:
         """
-        Mark a specific notification as read.
+        Mark one notification as read.
 
         Args:
-            notification_id: ID of the notification to mark as read.
+            notification_id: Notification UUID.
 
         Returns:
-            Confirmation message.
+            Confirmation.
         """
-        return client.put(f"/notifications/{notification_id}/mark_as_read")
+        client.post(f"/notifications/{notification_id}/read")
+        return {"read": notification_id}
 
-    # --------------------------------------------------------- Server settings
+    # ------------------------------------------------------------------
+    # Server settings
+    # ------------------------------------------------------------------
 
     @mcp.tool()
     def get_server_settings() -> dict:
         """
-        Get current server settings (admin only).
+        Get the server's public settings (units, currency, sign-up and SSO options).
 
         Returns:
-            Server settings object.
+            Public server settings.
         """
-        return client.get("/server_settings")
-
-    @mcp.tool()
-    def edit_server_settings(
-        units: str | None = None,
-        num_records_per_page: int | None = None,
-        public_shareable_links: bool | None = None,
-        public_shareable_links_user_info: bool | None = None,
-        signup_enabled: bool | None = None,
-        signup_require_admin_approval: bool | None = None,
-        signup_require_email_verification: bool | None = None,
-        sso_enabled: bool | None = None,
-        local_login_enabled: bool | None = None,
-        sso_auto_redirect: bool | None = None,
-        tileserver_url: str | None = None,
-        tileserver_attribution: str | None = None,
-        map_background_color: str | None = None,
-        currency: str | None = None,
-    ) -> dict:
-        """
-        Update server settings (admin only). Only supply the fields you want to change.
-
-        Args:
-            units: Default units ("metric" or "imperial").
-            num_records_per_page: Default page size.
-            public_shareable_links: Allow public shareable links.
-            public_shareable_links_user_info: Include user info in shareable links.
-            signup_enabled: Allow new registrations.
-            signup_require_admin_approval: Require admin approval for new accounts.
-            signup_require_email_verification: Require email verification.
-            sso_enabled: Enable SSO login.
-            local_login_enabled: Enable local username/password login.
-            sso_auto_redirect: Auto-redirect to SSO provider.
-            tileserver_url: Custom map tile server URL.
-            tileserver_attribution: Map tile server attribution text.
-            map_background_color: Map background color hex code.
-            currency: Default currency code.
-
-        Returns:
-            Updated server settings object.
-        """
-        # Fetch current to fill all required fields
-        current = client.get("/server_settings")
-        updates = {
-            k: v
-            for k, v in {
-                "units": units,
-                "num_records_per_page": num_records_per_page,
-                "public_shareable_links": public_shareable_links,
-                "public_shareable_links_user_info": public_shareable_links_user_info,
-                "signup_enabled": signup_enabled,
-                "signup_require_admin_approval": signup_require_admin_approval,
-                "signup_require_email_verification": signup_require_email_verification,
-                "sso_enabled": sso_enabled,
-                "local_login_enabled": local_login_enabled,
-                "sso_auto_redirect": sso_auto_redirect,
-                "tileserver_url": tileserver_url,
-                "tileserver_attribution": tileserver_attribution,
-                "map_background_color": map_background_color,
-                "currency": currency,
-            }.items()
-            if v is not None
-        }
-        payload = {**current, **updates}
-        return client.put("/server_settings", json=payload)
+        return client.get("/public/server-settings")
